@@ -33,7 +33,7 @@ try:  # package-style invocation
     from . import common
     from .common import (
         DEP_IDLE, DEP_DOWNLOADING, DEP_SWITCHED, DEP_ROLLED_BACK,
-        json_dumps, json_loads, sha256_hex,
+        DEP_RECALLED, json_dumps, json_loads, sha256_hex,
     )
     from .delta import (
         chunkify, decode_manifest, encode_offer, write_order_file,
@@ -43,7 +43,7 @@ except ImportError:  # script-style invocation
     from releng import common
     from releng.common import (
         DEP_IDLE, DEP_DOWNLOADING, DEP_SWITCHED, DEP_ROLLED_BACK,
-        json_dumps, json_loads, sha256_hex,
+        DEP_RECALLED, json_dumps, json_loads, sha256_hex,
     )
     from releng.delta import (
         chunkify, decode_manifest, encode_offer, write_order_file,
@@ -77,6 +77,9 @@ CREATE TABLE IF NOT EXISTS releases (
     rollback_to_sha TEXT,
     rollback_to_version TEXT,
     rollback_at REAL,
+    recalled INTEGER NOT NULL DEFAULT 0,
+    recall_report TEXT,
+    recall_acked INTEGER NOT NULL DEFAULT 0,
     last_poll_ok REAL
 );
 CREATE TABLE IF NOT EXISTS pending_chunks (
@@ -199,6 +202,18 @@ class ProxyStore:
         self.conn.executescript(SCHEMA)
         self.conn.commit()
         self._ensure_meta()
+        self._migrate()
+
+    def _migrate(self):
+        cols = {r["name"] for r in self.conn.execute(
+            "PRAGMA table_info(releases)")}
+        for name, decl in (("recalled", "INTEGER NOT NULL DEFAULT 0"),
+                           ("recall_report", "TEXT"),
+                           ("recall_acked", "INTEGER NOT NULL DEFAULT 0")):
+            if name not in cols:
+                self.conn.execute(
+                    "ALTER TABLE releases ADD COLUMN %s %s" % (name, decl))
+        self.conn.commit()
 
     def close(self):
         self.conn.close()
@@ -228,6 +243,19 @@ class ProxyStore:
             (key, value))
         self.conn.commit()
 
+    def _set_current(self, sha: str, version: str):
+        """Point the effective-config pointer at *sha* atomically.
+
+        Both keys move in one SQLite transaction, so a crash can never leave
+        the effective version describing a different package than the pointer.
+        """
+        for key, value in (("current_sha", sha), ("current_version", version)):
+            self.conn.execute(
+                "INSERT INTO meta(key,value) VALUES(?,?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, value))
+        self.conn.commit()
+
     def current(self):
         sha = self.meta_get("current_sha")
         ver = self.meta_get("current_version")
@@ -246,8 +274,7 @@ class ProxyStore:
             common.atomic_write_bytes(dst, data)
         self._store_chunks(data)
         if not self.current():
-            self.meta_set("current_sha", sha)
-            self.meta_set("current_version", version)
+            self._set_current(sha, version)
         common.fsync_dir(self.data_dir)
         return {"sha256": sha, "version": version, "size": len(data)}
 
@@ -324,10 +351,17 @@ class ProxyStore:
         self.conn.execute(
             "INSERT INTO releases(rid,stage,target_sha,target_version,token,"
             "traffic_bytes,receipt_acked) VALUES(?,?,?,?,?,0,0) "
-            "ON CONFLICT(rid) DO UPDATE SET stage=CASE WHEN releases.stage="
-            "'ROLLED_BACK' THEN releases.stage ELSE excluded.stage END, "
-            "target_sha=excluded.target_sha, "
-            "target_version=excluded.target_version, token=excluded.token",
+            "ON CONFLICT(rid) DO UPDATE SET "
+            # a durable recall wins over a late authorization: never move a
+            # recalled release back to DOWNLOADING
+            "stage=CASE WHEN releases.recalled=1 THEN releases.stage "
+            "WHEN releases.stage='ROLLED_BACK' THEN releases.stage "
+            "ELSE excluded.stage END, "
+            "target_sha=CASE WHEN releases.recalled=1 THEN releases.target_sha "
+            "ELSE excluded.target_sha END, "
+            "target_version=CASE WHEN releases.recalled=1 "
+            "THEN releases.target_version ELSE excluded.target_version END, "
+            "token=excluded.token",
             (rid, DEP_DOWNLOADING, msg["package_sha256"], msg["version"],
              msg["token"]))
         self.conn.commit()
@@ -367,6 +401,11 @@ class ProxyStore:
 
     def record_switch(self, rid: str, from_cur: dict, target_sha: str,
                       target_version: str):
+        # a recall that committed before the pointer moved must win
+        row = self.conn.execute(
+            "SELECT recalled FROM releases WHERE rid=?", (rid,)).fetchone()
+        if row is not None and row["recalled"]:
+            raise OSError("release %s was recalled; refusing to switch" % rid)
         # chunks of the new package become reusable local content, using the
         # publisher-provided order (no re-chunkifying of 2 MiB required)
         self.promote_pending_chunks(rid)
@@ -376,8 +415,7 @@ class ProxyStore:
             (DEP_SWITCHED, from_cur["sha256"], from_cur["version"],
              time.time(), rid))
         self.conn.commit()
-        self.meta_set("current_sha", target_sha)
-        self.meta_set("current_version", target_version)
+        self._set_current(target_sha, target_version)
 
     def mark_receipt_acked(self, rid: str):
         self.conn.execute(
@@ -391,8 +429,83 @@ class ProxyStore:
             (DEP_ROLLED_BACK, target["sha256"], target["version"],
              time.time(), rid))
         self.conn.commit()
-        self.meta_set("current_sha", target["sha256"])
-        self.meta_set("current_version", target["version"])
+        self._set_current(target["sha256"], target["version"])
+
+    # ---- recall -------------------------------------------------------- #
+    def mark_recalled(self, rid: str):
+        """Persist the withdrawal flag.
+
+        Written before any local pointer change: a restart, a lost response
+        or a late authorization can never undo it. The reconcile step is
+        rerun after a restart until the report is written, and rerunning it
+        is idempotent (restoring the pre-switch pointer is a plain swap).
+        """
+        self.conn.execute(
+            "INSERT INTO releases(rid,stage,recalled) VALUES(?,?,1) "
+            "ON CONFLICT(rid) DO UPDATE SET recalled=1",
+            (rid, DEP_IDLE))
+        self.conn.commit()
+
+    def stored_recall_report(self, rid: str):
+        raw = self.conn.execute(
+            "SELECT recall_report FROM releases WHERE rid=?",
+            (rid,)).fetchone()
+        if not raw or not raw["recall_report"]:
+            return None
+        value = raw["recall_report"]
+        if isinstance(value, dict):
+            return value
+        if isinstance(value, str):
+            return json.loads(value)
+        # json_dumps returned bytes when written; json_loads accepts both
+        return json_loads(value)
+
+    def write_recall_report(self, rid: str, report: dict):
+        """Durably record the reconciled state together with the stage.
+
+        Local pointer swaps (meta_set) already fsynced the package file; this
+        row is the authority the agent replays to the publisher.
+        """
+        self.conn.execute(
+            "UPDATE releases SET recalled=1, recall_report=?, stage=? "
+            "WHERE rid=?",
+            (json_dumps(report).decode("utf-8"), DEP_RECALLED, rid))
+        self.conn.commit()
+
+    def recall_acked(self, rid: str) -> bool:
+        row = self.conn.execute(
+            "SELECT recall_acked FROM releases WHERE rid=?",
+            (rid,)).fetchone()
+        return bool(row and row["recall_acked"])
+
+    def unreconciled_recalls(self):
+        """Releases withdrawn locally whose report has not been accepted.
+
+        Reconciliation is driven off this durable set rather than only the
+        active release, so a proxy that moved on (or one that was restarted)
+        still converges with nothing but polling.
+        """
+        rows = self.conn.execute(
+            "SELECT rid FROM releases WHERE recalled=1 AND recall_acked=0 "
+            "ORDER BY rid").fetchall()
+        return [r["rid"] for r in rows]
+
+    def list_releases(self):
+        rows = self.conn.execute(
+            "SELECT rid, stage, recalled, recall_acked FROM releases "
+            "ORDER BY rid").fetchall()
+        return [dict(r) for r in rows]
+
+    def mark_recall_acked(self, rid: str):
+        self.conn.execute(
+            "UPDATE releases SET recall_acked=1 WHERE rid=?", (rid,))
+        self.conn.commit()
+
+    def is_recalled(self, rid: str) -> bool:
+        row = self.conn.execute(
+            "SELECT recalled FROM releases WHERE rid=?",
+            (rid,)).fetchone()
+        return bool(row and row["recalled"])
 
 
 # --------------------------------------------------------------------------- #
@@ -425,12 +538,45 @@ class ProxyAgent:
     # ------------------------------------------------------------------ #
     def run(self):
         while not self._stop.is_set():
+            # Reconcile every withdrawn release (not just the active one):
+            # converging needs only polling and survives restarts on either
+            # side.
+            pending = self.store.unreconciled_recalls()
+            if pending:
+                try:
+                    for rid in pending:
+                        self._reconcile_recall(rid)
+                except (OSError, http.client.HTTPException) as exc:
+                    self.log("recall report not deliverable (%s); retry in "
+                             "%.1fs" % (exc, self.backoff))
+                    self._stop.wait(self.backoff)
+                    self.backoff = min(self.backoff * 2, CONNECT_BACKOFF[1])
+                except Exception as exc:  # pragma: no cover - never die
+                    self.log("recall reconcile error (%s: %s); retry in "
+                             "%.1fs" % (type(exc).__name__, exc, self.backoff))
+                    self._stop.wait(self.backoff)
+                    self.backoff = min(self.backoff * 2, CONNECT_BACKOFF[1])
+                else:
+                    self.backoff = CONNECT_BACKOFF[0]
+                    # keep re-confirming slowly: if either side restarted
+                    # mid-flight, this converges again
+                    self._stop.wait(2.0)
+                continue
             rid = self.store.meta_get("active_release")
             if not rid:
                 self._stop.wait(0.5)
                 continue
             rel = self.store.get_release(rid)
+            if rel is not None and rel["recalled"]:
+                # already acked: this release is fully reconciled, settle
+                # into waiting for withdrawals that are still pending
+                self._stop.wait(1.0)
+                continue
             try:
+                # Even when not polling (e.g. downloading chunks), pull the
+                # durable withdrawal marker so a recall is noticed promptly.
+                if self._check_recall(rid):
+                    continue
                 if rel["stage"] == DEP_DOWNLOADING:
                     # resume first: a restart may have left chunks on disk
                     self._execute_download(rid, rel)
@@ -440,6 +586,13 @@ class ProxyAgent:
             except (OSError, http.client.HTTPException) as exc:
                 self.log("publisher unreachable (%s); keep serving, retry "
                          "in %.1fs" % (exc, self.backoff))
+                self._stop.wait(self.backoff)
+                self.backoff = min(self.backoff * 2, CONNECT_BACKOFF[1])
+            except Exception as exc:  # pragma: no cover - keep the agent up
+                # a malformed response or a local disk hiccup must never
+                # turn into a silent dead agent: log and retry slowly
+                self.log("unexpected error in agent loop (%s: %s); retry "
+                         "in %.1fs" % (type(exc).__name__, exc, self.backoff))
                 self._stop.wait(self.backoff)
                 self.backoff = min(self.backoff * 2, CONNECT_BACKOFF[1])
 
@@ -452,7 +605,7 @@ class ProxyAgent:
                 "release_id": rid, "proxy_id": self.proxy_id,
                 "token": rel["token"], "sha256": rel["target_sha"],
                 "version": rel["target_version"], "at": time.time()}
-        if rel["stage"] == DEP_ROLLED_BACK:
+        if rel["stage"] == DEP_ROLLED_BACK and not rel["recalled"]:
             body["rollback"] = {
                 "from_sha": rel["switched_from_sha"],
                 "to_sha": rel["rollback_to_sha"],
@@ -467,12 +620,24 @@ class ProxyAgent:
             raise OSError("poll HTTP %s" % resp.status)
         msg = json_loads(data)
         self.store.mark_poll_ok(rid)
-        if msg.get("type") == "AUTH":
+        if msg.get("type") == "RECALL":
+            # The publisher has withdrawn this release. Record the durable
+            # flag first; the reconcile loop then restores/reports and no
+            # later AUTH (even a late one) can make this release effective.
+            self._enter_recall(rid)
+        elif msg.get("type") == "AUTH":
+            if self.store.is_recalled(rid):
+                # late authorization for a withdrawn release: ignore it
+                self.log("ignoring late authorization for recalled release "
+                         "%s" % rid)
+                self._stop.wait(1.0)
+                return
             self.log("received switch token for %s -> %s" % (
                 rid, msg["version"]))
             self.store.begin_authorization(msg)
             new_rel = self.store.get_release(rid)
-            if new_rel["stage"] == DEP_DOWNLOADING:
+            if new_rel["stage"] == DEP_DOWNLOADING and \
+                    not new_rel["recalled"]:
                 self._execute_download(rid, new_rel)
         else:
             # NOP (release paused/done/aborted, or no token due yet):
@@ -482,6 +647,110 @@ class ProxyAgent:
             if msg.get("release_state") == "ABORTED":
                 self.log("publisher aborted release %s (rollback "
                          "somewhere)" % rid)
+
+    # ------------------------------------------------------------------ #
+    def _check_recall(self, rid: str) -> bool:
+        """Lightweight durable-flag pull; returns True if recall was applied.
+
+        Best effort: any network error is treated as "not recalled" and the
+        regular poll/download path retries (its own error handling applies).
+        """
+        try:
+            conn = self._connection()
+            try:
+                conn.request("GET", "/api/v1/recall",
+                             headers={"X-Release": rid})
+                resp = conn.getresponse()
+                data = resp.read()
+            finally:
+                conn.close()
+        except (OSError, http.client.HTTPException):
+            return False
+        if resp.status >= 400:
+            return False
+        msg = json_loads(data)
+        if msg.get("type") == "RECALL":
+            self._enter_recall(rid)
+            return True
+        return False
+
+    # ------------------------------------------------------------------ #
+    # Recall handling
+    # ------------------------------------------------------------------ #
+    def _enter_recall(self, rid: str, rel: dict = None):
+        """Persist the withdrawal and compute what to restore.
+
+        * not switched yet (DOWNLOADING/IDLE): keep serving the current
+          configuration unchanged and report it;
+        * switched (SWITCHED): restore the exact package/version this proxy
+          was serving before this release switched it — also when its
+          success receipt never reached the publisher.
+        """
+        rel = rel or self.store.get_release(rid)
+        if rel is None:
+            self.store.join_release(rid)
+            rel = self.store.get_release(rid)
+        if rel["recalled"] and self.store.stored_recall_report(rid):
+            return  # already reconciled and reported (idempotent)
+        cur = self.store.current()
+        stage = rel["stage"]
+        from_sha = from_version = None
+        if stage in (DEP_SWITCHED, DEP_ROLLED_BACK):
+            # "actual before this release" = what this proxy served right
+            # before this release switched it
+            from_sha = rel["switched_from_sha"]
+            from_version = rel["switched_from_version"]
+        if stage == DEP_SWITCHED:
+            if not cur or not from_sha or not os.path.exists(os.path.join(
+                    self.store.versions_dir, from_sha + ".bin")):
+                raise OSError("pre-switch package %s is missing on disk" %
+                              (from_sha or "?"))
+            # full pre-switch configuration restored atomically; the package
+            # file is already in versions/, only the pointer moves
+            self.store._set_current(from_sha, from_version)
+            cur = self.store.current()
+            self.log("recall: restored %s -> %s (%s)" % (
+                self.proxy_id, from_version, from_sha))
+        else:
+            self.log("recall: %s had not switched (%s), keep %s" % (
+                self.proxy_id, stage, cur["version"] if cur else "-"))
+        report = {
+            "type": "RECALL_REPORT", "release_id": rid,
+            "proxy_id": self.proxy_id,
+            "from_sha": from_sha, "from_version": from_version,
+            "to_sha": cur["sha256"] if cur else None,
+            "to_version": cur["version"] if cur else None,
+            "switched": stage == DEP_SWITCHED,
+            "at": time.time()}
+        # Flag first, then the reconciled report: a crash in between re-runs
+        # reconciliation on restart and produces the same facts.
+        self.store.mark_recalled(rid)
+        self.store.write_recall_report(rid, report)
+
+    def _reconcile_recall(self, rid: str, rel: dict = None):
+        """Restore if needed, then deliver the persisted report until
+        accepted. Fully idempotent, so it is safe after any restart and
+        needs nothing but polling."""
+        report = self.store.stored_recall_report(rid)
+        if report is None or not rel or not rel["recalled"]:
+            self._enter_recall(rid, rel)
+            report = self.store.stored_recall_report(rid)
+        body = {"release_id": rid, "proxy_id": self.proxy_id,
+                "stage": DEP_RECALLED, "recall_report": report}
+        conn = self._connection()
+        try:
+            conn.request("POST", "/api/v1/poll", body=json_dumps(body),
+                         headers={"Content-Type": "application/json"})
+            resp = conn.getresponse()
+            data = resp.read()
+        finally:
+            conn.close()
+        if resp.status >= 400:
+            raise OSError("recall report HTTP %s" % resp.status)
+        self.store.mark_poll_ok(rid)
+        self.store.mark_recall_acked(rid)
+        self.log("recall report delivered for %s; serving %s" % (
+            rid, report.get("to_version") or "-"))
 
     # ------------------------------------------------------------------ #
     def _execute_download(self, rid: str, rel: dict):
@@ -513,7 +782,16 @@ class ProxyAgent:
             len(order), len(missing), rid))
 
         # 2) fetch every missing chunk; rows on disk make this resumable
-        for chash in missing:
+        for idx, chash in enumerate(missing):
+            if self.store.is_recalled(rid):
+                # withdrawn while downloading: stop fetching immediately;
+                # the recall loop will reconcile and report
+                self.log("release %s recalled mid-download; stop fetching" %
+                         rid)
+                return
+            if idx and idx % 40 == 0:
+                self.log("delta: fetched %d/%d chunks for %s" % (
+                    idx, len(missing), rid))
             conn = self._connection(counter)
             conn.request("GET", "/api/v1/chunk/" + chash, headers=headers)
             resp = conn.getresponse()
@@ -524,6 +802,11 @@ class ProxyAgent:
             if sha256_hex(blob) != chash:
                 raise OSError("chunk hash mismatch for %s" % chash)
             self.store.add_pending_chunk(rid, chash, blob)
+
+        if self.store.is_recalled(rid):
+            self.log("release %s recalled before reconstruct; not switching" %
+                     rid)
+            return
 
         # 3) reconstruct the full target package in manifest order and
         #    verify it end to end
@@ -544,6 +827,12 @@ class ProxyAgent:
 
         # 4) exactly-once forward switch, guarded by durable stage
         fresh = self.store.get_release(rid)
+        if fresh["recalled"]:
+            # the release was withdrawn while we were downloading; the
+            # recall loop restores/reports, never switch
+            self.log("release %s recalled during download; not switching" %
+                     rid)
+            return
         if fresh["stage"] != DEP_DOWNLOADING:
             self.log("stage is %s, skip duplicate switch" % fresh["stage"])
             return
@@ -581,6 +870,13 @@ class ProxyAgent:
                     return
                 raise OSError("receipt HTTP %s" % resp.status)
             except (OSError, http.client.HTTPException) as exc:
+                rel_now = self.store.get_release(rid)
+                if rel_now and rel_now["recalled"]:
+                    # Withdrawn meanwhile: the receipt would not be accepted
+                    # any more, and reconciliation (not confirmation) is the
+                    # correct next step.
+                    self.log("release %s recalled; stop receipt retries" % rid)
+                    return
                 self.log("receipt not deliverable (%s); retry in %.1fs" % (
                     exc, self.backoff))
                 self._stop.wait(self.backoff)
@@ -595,10 +891,10 @@ def cmd_rollback(store: ProxyStore):
     if not rid:
         raise SystemExit("no active release on this proxy")
     rel = store.get_release(rid)
-    if rel["stage"] != DEP_SWITCHED:
+    if rel is None or rel["stage"] != DEP_SWITCHED or rel["recalled"]:
         raise SystemExit(
-            "rollback only valid after a forward switch; stage=%s"
-            % rel["stage"])
+            "rollback only valid after a forward switch that is not "
+            "withdrawn; stage=%s" % (rel["stage"] if rel else "?"))
     from_sha = rel["switched_from_sha"]
     target_path = os.path.join(store.versions_dir, from_sha + ".bin")
     if not os.path.exists(target_path):
@@ -618,6 +914,14 @@ def cmd_status(store: ProxyStore):
     if rid:
         rel = store.get_release(rid)
         out["release"] = rel
+    if cur is not None:
+        # exact pre-switch package/version retained for a local rollback
+        out["rollback_available"] = bool(
+            rid and (store.get_release(rid) or {}).get("switched_from_sha"))
+    out["release_history"] = [
+        {"rid": r["rid"], "stage": r["stage"], "recalled": r["recalled"],
+         "recall_acked": r["recall_acked"]}
+        for r in store.list_releases()]
     print(json.dumps(out, indent=2))
 
 

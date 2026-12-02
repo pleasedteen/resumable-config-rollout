@@ -105,18 +105,23 @@ REL_ACTIVE = "ACTIVE"          # authorizations may flow (subject to pause)
 REL_PAUSED = "PAUSED"          # no *new* authorizations; old tokens valid
 REL_ABORTED = "ABORTED"        # a rollback was reported; no new authorizations
 REL_DONE = "DONE"              # every proxy confirmed the new version
+REL_RECALLING = "RECALLING"    # recall accepted; awaiting proxy confirmations
+REL_RECALLED = "RECALLED"      # recall accepted and every proxy reconciled
 
 # Per-proxy (assignment) states
 AS_PENDING = "PENDING"
 AS_AUTHORIZED = "AUTHORIZED"
 AS_CONFIRMED = "CONFIRMED"
 AS_ROLLED_BACK = "ROLLED_BACK"
+AS_RECALL_PENDING = "RECALL_PENDING"  # recall sent, actual state unconfirmed
+AS_RECALLED = "RECALLED"              # proxy confirmed it is back on its config
 
 # Proxy-side deployment states
 DEP_IDLE = "IDLE"
 DEP_DOWNLOADING = "DOWNLOADING"
 DEP_SWITCHED = "SWITCHED"
 DEP_ROLLED_BACK = "ROLLED_BACK"
+DEP_RECALLED = "RECALLED"
 
 
 def now_ts() -> float:

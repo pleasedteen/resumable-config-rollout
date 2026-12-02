@@ -7,10 +7,29 @@ Responsibilities
 * Authorize one batch at a time: a proxy in batch N+1 only receives a switch
   token after every proxy in batches 0..N has confirmed the new version.
 * Pause freezes *new* authorizations only; tokens already issued stay valid.
+* Recall (withdraw a release) is durable and immediate: no new token for the
+  current or any later batch, and a restart never resumes issuing them.
+  Tokens already handed out cannot authorize a switch once recall is
+  persistent: the proxy checks the durable withdraw flag before switching,
+  and the publisher refuses delta/offer/chunk requests for a recalled
+  assignment.
 * All state is fsynced to SQLite, so a replacement process started against
   the same data directory takes over the identical release (tokens included).
 * A rollback reported by any proxy aborts the release: no new tokens are
   issued, existing tokens remain valid (they are receipts of the past).
+
+Recall reconciliation
+--------------------
+Each assignment that was already ``AUTHORIZED``/``CONFIRMED`` becomes
+``RECALL_PENDING`` at the moment the recall commits. A proxy that had not
+switched yet just reports ``recall`` with its unchanged current package; a
+proxy that had switched restores the exact package/version it was on before
+the switch and reports that too (also when its receipt never arrived).
+The state only becomes ``RECALLED`` when that report comes back; a proxy
+that stays silent remains ``RECALL_PENDING`` (shown as 等待处理/offline).
+Because the pending flag and the rollback target live in the proxy's own
+SQLite, this survives restarts on both sides and needs only polling to
+converge.
 
 Run ``python -m releng.publisher --help`` for the command line.
 """
@@ -36,7 +55,9 @@ try:  # package-style invocation (python -m releng.publisher)
     from . import common, delta
     from .common import (
         REL_PENDING, REL_ACTIVE, REL_PAUSED, REL_ABORTED, REL_DONE,
+        REL_RECALLING, REL_RECALLED,
         AS_PENDING, AS_AUTHORIZED, AS_CONFIRMED, AS_ROLLED_BACK,
+        AS_RECALL_PENDING, AS_RECALLED,
         json_dumps, json_loads,
     )
     from .delta import chunkify, decode_offer, encode_manifest
@@ -44,7 +65,9 @@ except ImportError:  # script-style invocation (python -I releng/publisher.py)
     from releng import common, delta
     from releng.common import (
         REL_PENDING, REL_ACTIVE, REL_PAUSED, REL_ABORTED, REL_DONE,
+        REL_RECALLING, REL_RECALLED,
         AS_PENDING, AS_AUTHORIZED, AS_CONFIRMED, AS_ROLLED_BACK,
+        AS_RECALL_PENDING, AS_RECALLED,
         json_dumps, json_loads,
     )
     from releng.delta import chunkify, decode_offer, encode_manifest
@@ -81,7 +104,9 @@ CREATE TABLE IF NOT EXISTS releases (
     state TEXT NOT NULL,
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL,
-    rollback_note TEXT
+    rollback_note TEXT,
+    recalled_at REAL,
+    recall_note TEXT
 );
 CREATE TABLE IF NOT EXISTS assignments (
     rid TEXT NOT NULL,
@@ -97,6 +122,9 @@ CREATE TABLE IF NOT EXISTS assignments (
     rollback_from TEXT,
     rollback_to TEXT,
     rollback_at REAL,
+    recall_from TEXT,
+    recall_to TEXT,
+    recall_acked_at REAL,
     PRIMARY KEY (rid, proxy_id)
 );
 """
@@ -131,6 +159,19 @@ class PublisherStore:
         if "order_relpath" not in cols:
             self.conn.execute(
                 "ALTER TABLE packages ADD COLUMN order_relpath TEXT")
+        rcols = {r["name"] for r in self.conn.execute(
+            "PRAGMA table_info(releases)")}
+        for name, decl in (("recalled_at", "REAL"), ("recall_note", "TEXT")):
+            if name not in rcols:
+                self.conn.execute(
+                    "ALTER TABLE releases ADD COLUMN %s %s" % (name, decl))
+        acols = {r["name"] for r in self.conn.execute(
+            "PRAGMA table_info(assignments)")}
+        for name, decl in (("recall_from", "TEXT"), ("recall_to", "TEXT"),
+                           ("recall_acked_at", "REAL")):
+            if name not in acols:
+                self.conn.execute(
+                    "ALTER TABLE assignments ADD COLUMN %s %s" % (name, decl))
 
     def close(self):
         with self.lock:
@@ -230,12 +271,147 @@ class PublisherStore:
 
     def set_release_state(self, rid: str, state: str, note=None):
         with self.lock:
+            # A recall is final: pause/resume are operational freezes only
+            # and must never overwrite the withdraw marker's release state
+            # (that would stall the reconcile flow and look resumable).
+            rel = self.conn.execute(
+                "SELECT recalled_at FROM releases WHERE rid=?",
+                (rid,)).fetchone()
+            if rel is not None and rel["recalled_at"] is not None:
+                return
             self.conn.execute(
                 "UPDATE releases SET state=?, updated_at=?, rollback_note="
                 "COALESCE(?, rollback_note) WHERE rid=?",
                 (state, time.time(), note, rid))
             self.conn.commit()
             self.notify()
+
+    # ------------------------------------------------------------------ #
+    # Recall (withdraw a release)
+    #
+    # The withdrawal marker is the durable ``recalled_at`` column plus the
+    # release state; every gate below reads it on each decision, so a
+    # restarted publisher cannot resurrect authorizations for this release
+    # (or for later batches), unlike a pause which is resumable by design.
+    # ------------------------------------------------------------------ #
+    def _recall_blocked_locked(self, rel_row) -> bool:
+        return rel_row["recalled_at"] is not None
+
+    def recall_release(self, rid: str, note=None):
+        """Withdraw a release: stop the batch in flight and all later batches.
+
+        Tokens already issued are neutralized on the publisher side by the
+        recall checks in ``_authorize_if_due``/``validate_token`` and on the
+        proxy side by the durable withdrawal flag the proxy pulls while
+        polling. Idempotent: recalling a recalled release only refreshes
+        in-flight assignments and returns the same result.
+        """
+        with self.lock:
+            rel = self.conn.execute(
+                "SELECT * FROM releases WHERE rid=?", (rid,)).fetchone()
+            if rel is None:
+                raise KeyError("unknown release %s" % rid)
+            if rel["state"] == REL_RECALLED:
+                return self.get_release(rid)
+            if rel["recalled_at"] is None:
+                # Durable marker first, in one transaction with the state:
+                # from here on every authorization path sees the withdrawal.
+                now = time.time()
+                self.conn.execute(
+                    "UPDATE releases SET recalled_at=?, recall_note=?, "
+                    "state=?, rollback_note=COALESCE(?, rollback_note), "
+                    "updated_at=? WHERE rid=?",
+                    (now, note, REL_RECALLING, note, now, rid))
+                # Every member must be reconciled by the proxy itself; until
+                # it reports its actual post-recall state the assignment is
+                # RECALL_PENDING (shown as awaiting confirmation, and marked
+                # offline if the proxy is unreachable). No member can ever
+                # become eligible again, so no further batch is authorized.
+                self.conn.execute(
+                    "UPDATE assignments SET state=? WHERE rid=? AND state!=?",
+                    (AS_RECALL_PENDING, rid, AS_RECALLED))
+                self.conn.commit()
+                self.notify()
+            self._maybe_finish_recall_locked(rid)
+            return self.get_release(rid)
+
+    def _maybe_finish_recall_locked(self, rid: str):
+        """Promote the withdraw flow once every previously-authorized proxy
+        has reported its actual post-recall state.
+
+        The durable ``recalled_at`` marker already blocks every authorization
+        path, so the state transition is only informational: while proxies are
+        still reconciling the release reads ``RECALLING``; once all have
+        confirmed it reads ``RECALLED``. Proxies that never switched simply
+        report their unchanged config; switched ones report the restore.
+        """
+        rel = self.conn.execute(
+            "SELECT * FROM releases WHERE rid=?", (rid,)).fetchone()
+        if rel is None or rel["state"] not in (REL_RECALLING, REL_ACTIVE,
+                                               REL_PAUSED, REL_PENDING,
+                                               REL_DONE):
+            return
+        outstanding = self.conn.execute(
+            "SELECT COUNT(*) c FROM assignments WHERE rid=? AND state IN "
+            "(?,?)",
+            (rid, AS_AUTHORIZED, AS_RECALL_PENDING)).fetchone()["c"]
+        if outstanding == 0:
+            self.conn.execute(
+                "UPDATE releases SET state=?, updated_at=? WHERE rid=?",
+                (REL_RECALLED, time.time(), rid))
+            self.conn.commit()
+            self.notify()
+
+    def _record_recall_ack_locked(self, rid: str, proxy_id: str, ack: dict):
+        """A proxy reported what it actually runs after the recall.
+
+        Trust the proxy's own report (it knows whether it had switched and
+        what it restored), but only for a release that is being recalled.
+        """
+        rel = self.conn.execute(
+            "SELECT * FROM releases WHERE rid=?", (rid,)).fetchone()
+        if rel is None or rel["recalled_at"] is None:
+            return
+        row = self.conn.execute(
+            "SELECT * FROM assignments WHERE rid=? AND proxy_id=?",
+            (rid, proxy_id)).fetchone()
+        if row is None:
+            return
+        # state REPORTED by the proxy: it is now serving *version*. Note the
+        # proxy is the authority here, because only it knows whether it had
+        # switched before the recall arrived and which package it restored.
+        now = time.time()
+        self.conn.execute(
+            "UPDATE assignments SET state=?, recall_from=?, recall_to=?, "
+            "recall_acked_at=?, last_seen=? WHERE rid=? AND proxy_id=?",
+            (AS_RECALLED, ack.get("from_sha"), ack.get("to_sha"), now, now,
+             rid, proxy_id))
+        self.conn.commit()
+        self.notify()
+        self._maybe_finish_recall_locked(rid)
+
+    def _recall_flag(self, rid: str) -> bool:
+        """Whether the durable withdraw marker says *rid* is withdrawn."""
+        with self.lock:
+            rel = self.conn.execute(
+                "SELECT recalled_at FROM releases WHERE rid=?",
+                (rid,)).fetchone()
+            return bool(rel and rel["recalled_at"] is not None)
+
+    def recall_state(self, rid: str):
+        with self.lock:
+            rel = self.conn.execute(
+                "SELECT * FROM releases WHERE rid=?", (rid,)).fetchone()
+            return dict(rel) if rel else None
+
+    @staticmethod
+    def recall_directive(rel: dict) -> dict:
+        """The durable withdrawal directive sent to a proxy."""
+        if rel["recalled_at"] is None:
+            return {"type": "NOP"}
+        return {"type": "RECALL", "release_id": rel["rid"],
+                "target_sha256": rel["package_sha256"],
+                "version": rel["version"], "release_state": rel["state"]}
 
     def get_assignment(self, rid: str, proxy_id: str):
         with self.lock:
@@ -259,6 +435,10 @@ class PublisherStore:
         rel = self.conn.execute(
             "SELECT * FROM releases WHERE rid=?", (rid,)).fetchone()
         if rel is None or rel["state"] != REL_ACTIVE:
+            return None
+        # Durable recall marker: never issue a token for a withdrawn release,
+        # regardless of how many restarts happened in between.
+        if self._recall_blocked_locked(rel):
             return None
         mine = self.conn.execute(
             "SELECT * FROM assignments WHERE rid=? AND proxy_id=?",
@@ -317,6 +497,13 @@ class PublisherStore:
             if body.get("receipt"):
                 self._record_receipt_locked(rid, body["receipt"])
 
+            # A proxy confirming what it actually serves after a recall (it
+            # may have never switched, so this is independent of "rollback").
+            if body.get("recall_report"):
+                self._record_recall_ack_locked(
+                    rid, proxy_id, body["recall_report"])
+                self._maybe_finish_recall_locked(rid)
+
             self._maybe_finish_locked(rid)
             auth = self._authorize_if_due(rid, proxy_id)
             if auth:
@@ -325,6 +512,13 @@ class PublisherStore:
 
             rel = self.conn.execute(
                 "SELECT * FROM releases WHERE rid=?", (rid,)).fetchone()
+            # Deliver the durable withdraw directive before any wait, so a
+            # proxy that is polling (even just to reconcile after a restart)
+            # learns about the recall promptly. Repeated polls are fine: the
+            # proxy only acts once, guarded by its own persisted flag.
+            if self._recall_blocked_locked(rel):
+                self.notify()
+                return self.recall_directive(dict(rel))
             state = rel["state"]
             deadline = time.time() + LONG_POLL_SECONDS
             while state == REL_ACTIVE:
@@ -346,7 +540,6 @@ class PublisherStore:
                     self.lock.acquire()
                 rel = self.conn.execute(
                     "SELECT * FROM releases WHERE rid=?", (rid,)).fetchone()
-                state = rel["state"]
                 auth = self._authorize_if_due(rid, proxy_id)
                 if auth:
                     self.notify()
@@ -354,6 +547,9 @@ class PublisherStore:
                 self._maybe_finish_locked(rid)
                 rel = self.conn.execute(
                     "SELECT * FROM releases WHERE rid=?", (rid,)).fetchone()
+                if self._recall_blocked_locked(rel):
+                    self.notify()
+                    return self.recall_directive(dict(rel))
                 state = rel["state"]
             return {"type": "NOP", "release_state": state}
 
@@ -363,6 +559,13 @@ class PublisherStore:
             "SELECT * FROM assignments WHERE rid=? AND proxy_id=?",
             (rid, proxy_id)).fetchone()
         if row is None:
+            return
+        # A recall withdraws the release: a late/duplicated receipt must not
+        # make this release effective again (the proxy may legitimately have
+        # switched before it learned of the recall, and reconciled since).
+        rel = self.conn.execute(
+            "SELECT recalled_at FROM releases WHERE rid=?", (rid,)).fetchone()
+        if rel is not None and rel["recalled_at"] is not None:
             return
         # Token must match the one (durable) token we issued. Repeated
         # receipts (lost ACK retries) converge on the same CONFIRMED row.
@@ -393,6 +596,16 @@ class PublisherStore:
             (rid, proxy_id)).fetchone()
         if row is None:
             return
+        rel = self.conn.execute(
+            "SELECT state, recalled_at FROM releases WHERE rid=?",
+            (rid,)).fetchone()
+        if rel is None:
+            return
+        if self._recall_blocked_locked(rel):
+            # The recall flow owns the final state: a proxy still finishing
+            # its local restore reports the same facts, and its recall_report
+            # is what marks it RECALLED.
+            return
         if row["state"] == AS_ROLLED_BACK and row["rollback_to"] == rb["to_sha"]:
             return  # idempotent re-report after reconnect
         self.conn.execute(
@@ -400,8 +613,6 @@ class PublisherStore:
             "rollback_at=?, last_seen=? WHERE rid=? AND proxy_id=?",
             (AS_ROLLED_BACK, rb.get("from_sha"), rb["to_sha"],
              rb.get("at", time.time()), time.time(), rid, proxy_id))
-        rel = self.conn.execute(
-            "SELECT state FROM releases WHERE rid=?", (rid,)).fetchone()
         # A rollback invalidates the release even if it had already finished:
         # it must never issue another switch authorization for this release.
         if rel["state"] in (REL_ACTIVE, REL_PAUSED, REL_PENDING, REL_DONE):
@@ -437,6 +648,13 @@ class PublisherStore:
                 "SELECT * FROM assignments WHERE rid=? AND proxy_id=?",
                 (rid, proxy_id)).fetchone()
             if row is None or row["token"] != token or not token:
+                return False
+            rel = self.conn.execute(
+                "SELECT recalled_at FROM releases WHERE rid=?",
+                (rid,)).fetchone()
+            # A withdrawn release never authorizes a new switch: even a
+            # previously valid token must not fetch the target package now.
+            if rel is not None and rel["recalled_at"] is not None:
                 return False
             return row["state"] in (AS_AUTHORIZED, AS_CONFIRMED)
 
@@ -539,6 +757,18 @@ class _Handler(BaseHTTPRequestHandler):
             elif self.parsed.path == "/admin/status":
                 rid = self.parsed_query.get("release", [None])[0]
                 self._send_json(200, self.store.status(rid))
+            elif self.parsed.path == "/api/v1/recall":
+                # Minimal pull-only endpoint: a proxy that has restarted (or
+                # recovered from a lost message) can discover the durable
+                # withdrawal marker even when it only polls, without the
+                # long poll blocking it. No capability token is needed: the
+                # response is just a directive, not an authorization.
+                rid = self.headers.get("X-Release", "")
+                rel = self.store.recall_state(rid) if rid else None
+                if rel is None:
+                    self._send_json(200, {"type": "NOP"})
+                else:
+                    self._send_json(200, self.store.recall_directive(rel))
             elif self.parsed.path.startswith("/api/v1/chunk/"):
                 self._serve_chunk(self.parsed.path[len("/api/v1/chunk/"):])
             else:
@@ -568,9 +798,16 @@ class _Handler(BaseHTTPRequestHandler):
             elif self.parsed.path.endswith("/resume"):
                 rid = self.parsed.path.split("/")[-2]
                 rel = self.store.get_release(rid)
+                # A withdrawn release can never be un-withdrawn by resume:
+                # pause/resume only freeze authorizations, recall is final.
                 if rel and rel["state"] == REL_PAUSED:
                     self.store.set_release_state(rid, REL_ACTIVE)
                 self._send_json(200, self.store.get_release(rid))
+            elif self.parsed.path.endswith("/recall"):
+                rid = self.parsed.path.split("/")[-2]
+                req = json_loads(raw) if raw else {}
+                info = self.store.recall_release(rid, req.get("note"))
+                self._send_json(200, info)
             elif self.parsed.path == "/api/v1/poll":
                 resp = self.store.poll(json_loads(raw))
                 self._send_json(200, resp)
@@ -681,6 +918,12 @@ def _print_status(status: dict):
         rb = ""
         if p["state"] == AS_ROLLED_BACK:
             rb = "  ROLLED_BACK->%s" % (p["rollback_to"] or "?")
+        elif p["state"] == AS_RECALL_PENDING:
+            rb = "  AWAITING CONFIRMATION"
+            if not p["online"]:
+                rb += " (offline)"
+        elif p["state"] == AS_RECALLED:
+            rb = "  RECALLED serving %s" % (p["recall_to"] or "?")
         print("  %-18s %-5d %-12s %-10s %-18s %s%s" % (
             p["proxy_id"], p["batch_index"], p["state"], online,
             confirmed, seen, rb))
@@ -708,10 +951,13 @@ def main(argv=None):
     cr.add_argument("--order", required=True,
                     help='JSON list of lists, e.g. \'[["p1"],["p2","p3"]]\'')
 
-    for cmd in ("pause", "resume"):
+    for cmd in ("pause", "resume", "recall"):
         p = sub.add_parser(cmd)
         p.add_argument("--server", default="http://127.0.0.1:8080")
         p.add_argument("--release", required=True)
+        if cmd == "recall":
+            p.add_argument("--note", default=None,
+                           help="operator note recorded with the recall")
 
     st = sub.add_parser("status", help="show release/agent status")
     st.add_argument("--server", default="http://127.0.0.1:8080")
@@ -781,6 +1027,12 @@ def main(argv=None):
         info = _client_request(
             "POST", args.server,
             "/admin/releases/%s/%s" % (args.release, args.cmd))
+        print(json.dumps(info, indent=2))
+    elif args.cmd == "recall":
+        body = {"note": args.note} if args.note else {}
+        info = _client_request(
+            "POST", args.server,
+            "/admin/releases/%s/recall" % args.release, body=body)
         print(json.dumps(info, indent=2))
     elif args.cmd == "status":
         q = ("?release=" + args.release) if args.release else ""
