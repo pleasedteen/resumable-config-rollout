@@ -99,6 +99,10 @@ class TcpRelay:
         self.port = self.sock.getsockname()[1]
         self.up = threading.Event()
         self.slow = threading.Event()
+        # when frozen, existing connections are kept open but no bytes move,
+        # and new connections are accepted then parked: a long poll stays
+        # suspended without the underlying socket dying
+        self.frozen = threading.Event()
         # when set, requests whose path contains this substring are dropped
         self.drop_path_substring = None
         self.dropped = 0
@@ -114,6 +118,9 @@ class TcpRelay:
         if inspect_first:
             self._pump_inspected(src, dst)
             return
+        # Only the client->backend (inspected) pump honors freeze; the
+        # response direction keeps flowing, so unfreezing never deadlocks a
+        # connection whose request was already forwarded.
         while not self._stop.is_set():
             try:
                 data = src.recv(4096)
@@ -135,14 +142,23 @@ class TcpRelay:
         except OSError:
             pass
 
+    def _wait_unfrozen(self):
+        while self.frozen.is_set() and not self._stop.is_set():
+            time.sleep(0.05)
+
     def _pump_inspected(self, src, dst):
         """Transparent pump that parses sequential HTTP/1.1 requests on the
         connection and drops any that match the receipt rule. Each request
-        is fully buffered (headers + body) before being forwarded."""
+        is fully buffered (headers + body) before being forwarded. Freezing
+        this direction holds new requests on the client side while the
+        response-direction pump keeps working."""
         buf = bytearray()
         while not self._stop.is_set():
             idx = buf.find(b"\r\n\r\n")
             if idx < 0:
+                if self.frozen.is_set():
+                    self._wait_unfrozen()
+                    continue
                 data = self._recv_more(src, buf)
                 if data is None:
                     return
@@ -156,6 +172,9 @@ class TcpRelay:
                     length = int(line.split(b":", 1)[1])
             needed = header_end + length
             while len(buf) < needed:
+                if self.frozen.is_set():
+                    self._wait_unfrozen()
+                    continue
                 data = self._recv_more(src, buf)
                 if data is None:
                     return
@@ -223,6 +242,7 @@ class TcpRelay:
 
     def disconnect(self):
         """Drop new and in-flight connections immediately."""
+        self.frozen.clear()
         self.up.clear()
         with self._sessions_lock:
             for cli, up in self._sessions:
@@ -240,6 +260,14 @@ class TcpRelay:
     def reconnect(self):
         self.up.set()
 
+    def freeze(self):
+        """Keep sockets open but stop moving bytes: in-flight long polls
+        stay suspended (the client never sees a response or a reset)."""
+        self.frozen.set()
+
+    def unfreeze(self):
+        self.frozen.clear()
+
     def set_slow(self, value: bool):
         if value:
             self.slow.set()
@@ -248,6 +276,7 @@ class TcpRelay:
 
     def stop(self):
         self._stop.set()
+        self.frozen.clear()
         self.up.set()
         self.sock.close()
 
@@ -322,7 +351,7 @@ def publisher_proc(name, data_dir):
                        os.path.join(ROOT, "releng", "publisher.py"),
                        "serve", "--data", data_dir, "--port", "0"],
                 env={"RELENG_OFFLINE_SECONDS": "3",
-                     "RELENG_LONGPOLL_SECONDS": "2"})
+                     "RELENG_LONGPOLL_SECONDS": "1"})
     deadline = time.time() + 15
     while time.time() < deadline:
         if os.path.exists(endpoint_file):
@@ -805,9 +834,32 @@ def main():
         check("last confirmed version still displayed while offline",
               p2row["confirmed_version"] == "v1.0.0",
               p2row["confirmed_version"])
+        check("observed actual version/hash retained while offline",
+              p2row["observed_version"] == "v1.0.0" and
+              p2row["observed_sha256"] == info_old["sha256"],
+              str((p2row["observed_version"], p2row["observed_sha256"])))
         check("last-seen age shown",
               p2row["seconds_since_seen"] >= wait - 1.5)
+        # while the proxy stays unreachable, last_seen must freeze: a parked
+        # long poll must not be refreshing the contact timestamp
+        age_before = p2row["seconds_since_seen"]
+        time.sleep(2.0)
+        st = http_json("GET", pub_url, "/admin/status?release=" + rid6)
+        p2row = next(p for p in st["proxies"] if p["proxy_id"] == "p2")
+        check("last_seen does not advance without a real contact",
+              p2row["seconds_since_seen"] >= age_before + 1.5,
+              "%s -> %s" % (age_before, p2row["seconds_since_seen"]))
         relays["p2"].reconnect()
+        wait_until("p2 ONLINE again after reconnect", lambda:
+                   next(p for p in http_json(
+                       "GET", pub_url, "/admin/status?release=" + rid6
+                       )["proxies"] if p["proxy_id"] == "p2")["online"])
+        st = http_json("GET", pub_url, "/admin/status?release=" + rid6)
+        p2row = next(p for p in st["proxies"] if p["proxy_id"] == "p2")
+        check("reconnected proxy shows actual served version/hash",
+              p2row["online"] and
+              p2row["observed_version"] == "v1.0.0" and
+              p2row["observed_sha256"] == info_old["sha256"])
 
         # ------------------------------------------------------------ #
         step("10. traffic budget (<=128 KiB two-way per upgraded proxy)")

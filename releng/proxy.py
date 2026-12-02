@@ -350,6 +350,19 @@ class ProxyStore:
             (time.time(), rid))
         self.conn.commit()
 
+    def next_poll_seq(self) -> int:
+        """Monotonic per-proxy sequence number for real poll attempts.
+
+        The publisher rejects any poll whose seq is not newer than the last
+        one it recorded, so a late response from an earlier long poll can
+        never overwrite fresher state (e.g. after a rollback).
+        """
+        row = self.conn.execute(
+            "SELECT value FROM meta WHERE key='poll_seq'").fetchone()
+        seq = (int(row["value"]) + 1) if row else 1
+        self.meta_set("poll_seq", str(seq))
+        return seq
+
     def add_pending_chunk(self, rid: str, chash: str, data: bytes):
         rel = os.path.join("staging", rid, chash + ".part")
         full = os.path.join(self.data_dir, rel)
@@ -446,7 +459,14 @@ class ProxyAgent:
     # ------------------------------------------------------------------ #
     def _poll(self, rid: str, rel: dict):
         body = {"release_id": rid, "proxy_id": self.proxy_id,
-                "stage": rel["stage"]}
+                "stage": rel["stage"], "seq": self.store.next_poll_seq()}
+        # Observation, not confirmation: report the version/hash this proxy
+        # actually serves right now (including while still PENDING or
+        # downloading the next package).
+        cur = self.store.current()
+        if cur:
+            body["current"] = {"sha256": cur["sha256"],
+                               "version": cur["version"]}
         if rel["stage"] == DEP_SWITCHED and not rel["receipt_acked"]:
             body["receipt"] = {
                 "release_id": rid, "proxy_id": self.proxy_id,
@@ -456,6 +476,7 @@ class ProxyAgent:
             body["rollback"] = {
                 "from_sha": rel["switched_from_sha"],
                 "to_sha": rel["rollback_to_sha"],
+                "to_version": rel["rollback_to_version"],
                 "at": rel["rollback_at"]}
         conn = self._connection()
         conn.request("POST", "/api/v1/poll", body=json_dumps(body),

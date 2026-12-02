@@ -97,6 +97,9 @@ CREATE TABLE IF NOT EXISTS assignments (
     rollback_from TEXT,
     rollback_to TEXT,
     rollback_at REAL,
+    observed_sha256 TEXT,
+    observed_version TEXT,
+    last_poll_seq INTEGER,
     PRIMARY KEY (rid, proxy_id)
 );
 """
@@ -126,11 +129,22 @@ class PublisherStore:
         self.changed = threading.Event()
 
     def _migrate(self):
-        cols = {r["name"] for r in self.conn.execute(
+        pkg_cols = {r["name"] for r in self.conn.execute(
             "PRAGMA table_info(packages)")}
-        if "order_relpath" not in cols:
+        if "order_relpath" not in pkg_cols:
             self.conn.execute(
                 "ALTER TABLE packages ADD COLUMN order_relpath TEXT")
+        asn_cols = {r["name"] for r in self.conn.execute(
+            "PRAGMA table_info(assignments)")}
+        if "observed_sha256" not in asn_cols:
+            self.conn.execute(
+                "ALTER TABLE assignments ADD COLUMN observed_sha256 TEXT")
+        if "observed_version" not in asn_cols:
+            self.conn.execute(
+                "ALTER TABLE assignments ADD COLUMN observed_version TEXT")
+        if "last_poll_seq" not in asn_cols:
+            self.conn.execute(
+                "ALTER TABLE assignments ADD COLUMN last_poll_seq INTEGER")
 
     def close(self):
         with self.lock:
@@ -308,7 +322,39 @@ class PublisherStore:
             assignment = self.get_assignment(rid, proxy_id)
             if assignment is None:
                 return {"type": "NOP", "reason": "unknown release/proxy"}
-            self.touch(rid, proxy_id)
+            # Staleness guard: the proxy numbers every real poll attempt with
+            # a monotonic sequence. A late response from an earlier poll (or a
+            # replay from before a rollback/reconnect) must never refresh
+            # last_seen nor overwrite newer observations.
+            seq = body.get("seq")
+            if seq is not None and assignment["last_poll_seq"] is not None \
+                    and seq <= assignment["last_poll_seq"]:
+                return {"type": "NOP", "reason": "stale poll",
+                        "release_state": self.conn.execute(
+                            "SELECT state FROM releases WHERE rid=?",
+                            (rid,)).fetchone()["state"]}
+            # A real contact: the request itself arrived. Being parked inside
+            # the long-poll wait below does NOT refresh this timestamp.
+            # Record the contact and the accepted sequence durably together.
+            self.conn.execute(
+                "UPDATE assignments SET last_seen=?, last_poll_seq=? "
+                "WHERE rid=? AND proxy_id=?",
+                (time.time(),
+                 seq if seq is not None else assignment["last_poll_seq"],
+                 rid, proxy_id))
+            self.conn.commit()
+
+            # Observation only: the version/hash the proxy is actually
+            # serving right now. This never confirms anything — the batch gate
+            # opens solely on durable switch receipts.
+            observed = body.get("current")
+            if isinstance(observed, dict) and observed.get("sha256"):
+                self.conn.execute(
+                    "UPDATE assignments SET observed_sha256=?, "
+                    "observed_version=? WHERE rid=? AND proxy_id=?",
+                    (observed["sha256"], observed.get("version"),
+                     rid, proxy_id))
+                self.conn.commit()
 
             rb = body.get("rollback")
             if rb:
@@ -331,9 +377,10 @@ class PublisherStore:
                 assignment = self.get_assignment(rid, proxy_id)
                 if assignment["state"] != AS_PENDING:
                     break
-                # heartbeat: a proxy parked in a long poll is still online,
-                # so refresh last_seen on every wake cycle (<= 2s)
-                self.touch(rid, proxy_id)
+                # NOTE: deliberately no last_seen refresh here. A connection
+                # parked in a long poll is not a new contact; if the proxy
+                # vanished, its last_seen must age against the offline
+                # threshold instead of being kept alive by the wait loop.
                 self.changed.clear()
                 remaining = deadline - time.time()
                 if remaining <= 0:
@@ -394,12 +441,20 @@ class PublisherStore:
         if row is None:
             return
         if row["state"] == AS_ROLLED_BACK and row["rollback_to"] == rb["to_sha"]:
+            # Re-reporting the same rollback after a reconnect still refreshes
+            # the observation so the query keeps showing the actual package.
+            self.conn.execute(
+                "UPDATE assignments SET observed_sha256=?, observed_version=? "
+                "WHERE rid=? AND proxy_id=?",
+                (rb["to_sha"], rb.get("to_version"), rid, proxy_id))
             return  # idempotent re-report after reconnect
         self.conn.execute(
             "UPDATE assignments SET state=?, rollback_from=?, rollback_to=?, "
-            "rollback_at=?, last_seen=? WHERE rid=? AND proxy_id=?",
+            "rollback_at=?, last_seen=?, observed_sha256=?, observed_version=? "
+            "WHERE rid=? AND proxy_id=?",
             (AS_ROLLED_BACK, rb.get("from_sha"), rb["to_sha"],
-             rb.get("at", time.time()), time.time(), rid, proxy_id))
+             rb.get("at", time.time()), time.time(), rb["to_sha"],
+             rb.get("to_version"), rid, proxy_id))
         rel = self.conn.execute(
             "SELECT state FROM releases WHERE rid=?", (rid,)).fetchone()
         # A rollback invalidates the release even if it had already finished:
@@ -595,6 +650,10 @@ class _Handler(BaseHTTPRequestHandler):
         if not self.store.validate_token(rid, proxy_id, token):
             self._error(403, "invalid or unknown switch token")
             return None
+        # A delta exchange (offer manifest or chunk fetch) is genuine
+        # two-way traffic and therefore a real contact that keeps the proxy
+        # online even while it is too busy downloading to long-poll.
+        self.store.touch(rid, proxy_id)
         return rid, proxy_id, token
 
     def _handle_offer(self, raw: bytes):
@@ -671,19 +730,25 @@ def _print_status(status: dict):
         rel["rid"], rel["name"], rel["version"], rel["state"]))
     if rel.get("rollback_note"):
         print("  rollback note: %s" % rel["rollback_note"])
-    print("  %-18s %-5s %-12s %-10s %-18s %s" % (
-        "proxy", "batch", "state", "online", "last confirmed", "last seen"))
+    print("  %-14s %-5s %-11s %-8s %-22s %-22s %s" % (
+        "proxy", "batch", "state", "online", "observed (actual)",
+        "confirmed", "last seen"))
     for p in status["proxies"]:
-        confirmed = p["confirmed_version"] or "-"
+        observed = (p["observed_version"] or "-")
+        if p["observed_sha256"]:
+            observed += " " + p["observed_sha256"][:12]
+        confirmed = (p["confirmed_version"] or "-")
+        if p["confirmed_sha256"]:
+            confirmed += " " + p["confirmed_sha256"][:12]
         seen = ("%ss ago" % p["seconds_since_seen"]
                 if p["seconds_since_seen"] is not None else "never")
         online = "ONLINE" if p["online"] else "OFFLINE"
         rb = ""
         if p["state"] == AS_ROLLED_BACK:
             rb = "  ROLLED_BACK->%s" % (p["rollback_to"] or "?")
-        print("  %-18s %-5d %-12s %-10s %-18s %s%s" % (
+        print("  %-14s %-5d %-11s %-8s %-22s %-22s %s%s" % (
             p["proxy_id"], p["batch_index"], p["state"], online,
-            confirmed, seen, rb))
+            observed, confirmed, seen, rb))
 
 
 def main(argv=None):
