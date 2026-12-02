@@ -11,6 +11,10 @@ Responsibilities
   the same data directory takes over the identical release (tokens included).
 * A rollback reported by any proxy aborts the release: no new tokens are
   issued, existing tokens remain valid (they are receipts of the past).
+* Delta delivery is content-defined: the publisher only ever stores the
+  *target* package.  An agent downloads the target's ordered chunk manifest,
+  keeps the chunks it already holds from its old package, and fetches just
+  the missing ones -- so a <=4 KiB edit moves only a few small chunks.
 
 Run ``python -m releng.publisher --help`` for the command line.
 """
@@ -39,7 +43,7 @@ try:  # package-style invocation (python -m releng.publisher)
         AS_PENDING, AS_AUTHORIZED, AS_CONFIRMED, AS_ROLLED_BACK,
         json_dumps, json_loads,
     )
-    from .delta import chunkify, decode_offer, encode_manifest
+    from .delta import chunkify, wire_id_of
 except ImportError:  # script-style invocation (python -I releng/publisher.py)
     from releng import common, delta
     from releng.common import (
@@ -47,7 +51,7 @@ except ImportError:  # script-style invocation (python -I releng/publisher.py)
         AS_PENDING, AS_AUTHORIZED, AS_CONFIRMED, AS_ROLLED_BACK,
         json_dumps, json_loads,
     )
-    from releng.delta import chunkify, decode_offer, encode_manifest
+    from releng.delta import chunkify, wire_id_of
 
 OFFLINE_AFTER_SECONDS = float(os.environ.get("RELENG_OFFLINE_SECONDS", "15"))
 # keep the server-side poll shorter than the client's socket timeout and,
@@ -124,6 +128,9 @@ class PublisherStore:
         self.conn.commit()
         # pinged whenever a mutation happens; long polls wait on it
         self.changed = threading.Event()
+        # wire id (16 hex chars) -> full chunk sha256, for the delta endpoints
+        self.wire_index = {}
+        self._rebuild_wire_index()
 
     def _migrate(self):
         cols = {r["name"] for r in self.conn.execute(
@@ -131,6 +138,12 @@ class PublisherStore:
         if "order_relpath" not in cols:
             self.conn.execute(
                 "ALTER TABLE packages ADD COLUMN order_relpath TEXT")
+
+    def _rebuild_wire_index(self):
+        with self.lock:
+            self.wire_index = {
+                wire_id_of(r["sha256"]): r["sha256"] for r in
+                self.conn.execute("SELECT sha256 FROM chunks")}
 
     def close(self):
         with self.lock:
@@ -152,7 +165,7 @@ class PublisherStore:
                 common.atomic_write_bytes(os.path.join(self.data_dir, rel), data)
                 order = []
                 for chash, payload in chunkify(data):
-                    order.append(chash)
+                    order.append(wire_id_of(chash))
                     crow = self.conn.execute(
                         "SELECT 1 FROM chunks WHERE sha256=?", (chash,)).fetchone()
                     if crow is None:
@@ -162,6 +175,7 @@ class PublisherStore:
                         self.conn.execute(
                             "INSERT INTO chunks(sha256,relpath,size) VALUES(?,?,?)",
                             (chash, crel, len(payload)))
+                        self.wire_index[wire_id_of(chash)] = chash
                 order_rel = os.path.join("packages", sha + ".order")
                 delta.write_order_file(
                     os.path.join(self.data_dir, order_rel), order)
@@ -173,19 +187,23 @@ class PublisherStore:
                 common.fsync_dir(self.data_dir)
                 count = len(order)
             else:
-                count = self.conn.execute(
-                    "SELECT COUNT(*) c FROM chunks c, packages p "
-                    "WHERE p.sha256=?", (sha,)).fetchone()["c"]
+                count = len(delta.read_order_file(os.path.join(
+                    self.data_dir, self.conn.execute(
+                        "SELECT order_relpath FROM packages WHERE sha256=?",
+                        (sha,)).fetchone()["order_relpath"])))
             return {"sha256": sha, "version": version,
                     "size": len(data), "chunks": count}
 
-    def get_chunk_path(self, chash: str):
+    def chunk_info_by_wire(self, wire_id: str):
+        """Return ``(relpath, size)`` for a wire id, or ``None``."""
+        sha = self.wire_index.get(wire_id)
+        if sha is None:
+            return None
         with self.lock:
             row = self.conn.execute(
-                "SELECT relpath FROM chunks WHERE sha256=?", (chash,)).fetchone()
-            if not row:
-                return None
-            return os.path.join(self.data_dir, row["relpath"])
+                "SELECT relpath, size FROM chunks WHERE sha256=?",
+                (sha,)).fetchone()
+        return (row["relpath"], row["size"]) if row else None
 
     # ------------------------------------------------------------------ #
     # Releases
@@ -440,9 +458,8 @@ class PublisherStore:
                 return False
             return row["state"] in (AS_AUTHORIZED, AS_CONFIRMED)
 
-    def build_manifest(self, blob: bytes):
-        rid_raw, have = decode_offer(blob)
-        rid = rid_raw.hex()
+    def build_manifest(self, rid: str):
+        """The ordered wire-id manifest of the release's target package."""
         with self.lock:
             rel = self.conn.execute(
                 "SELECT * FROM releases WHERE rid=?", (rid,)).fetchone()
@@ -451,11 +468,10 @@ class PublisherStore:
             pkg = self.conn.execute(
                 "SELECT order_relpath FROM packages WHERE sha256=?",
                 (rel["package_sha256"],)).fetchone()
-        # Manifest carries the *full ordered* chunk list; the proxy keeps
-        # what it already has and only fetches the rest.
         order = delta.read_order_file(
             os.path.join(self.data_dir, pkg["order_relpath"]))
-        return encode_manifest(rid_raw, order), len(order)
+        return delta.encode_manifest(
+            bytes.fromhex(rid), bytes.fromhex(rel["package_sha256"]), order)
 
     # ------------------------------------------------------------------ #
     # Status
@@ -492,7 +508,8 @@ class PublisherStore:
 # HTTP layer
 # --------------------------------------------------------------------------- #
 class _Handler(BaseHTTPRequestHandler):
-    server_version = "RelengPublisher/1.0"
+    server_version = "RelengPublisher/2.0"
+    protocol_version = "HTTP/1.1"
 
     # silence default noisy logging; structured lines instead
     def log_message(self, fmt, *args):
@@ -539,10 +556,12 @@ class _Handler(BaseHTTPRequestHandler):
             elif self.parsed.path == "/admin/status":
                 rid = self.parsed_query.get("release", [None])[0]
                 self._send_json(200, self.store.status(rid))
-            elif self.parsed.path.startswith("/api/v1/chunk/"):
-                self._serve_chunk(self.parsed.path[len("/api/v1/chunk/"):])
+            elif self.parsed.path == "/api/v1/delta/manifest":
+                self._serve_manifest()
             else:
                 self._error(404, "not found")
+        except BrokenPipeError:
+            self.close_connection = True
         except Exception as exc:  # pragma: no cover - defensive
             self._error(500, "%s: %s" % (type(exc).__name__, exc))
 
@@ -577,17 +596,20 @@ class _Handler(BaseHTTPRequestHandler):
             elif self.parsed.path == "/api/v1/receipt":
                 self.store.record_receipt(json_loads(raw))
                 self._send_json(200, {"ok": True})
-            elif self.parsed.path == "/api/v1/delta/offer":
-                self._handle_offer(raw)
+            elif self.parsed.path == "/api/v1/delta/fetch":
+                self._serve_fetch(raw)
             else:
                 self._error(404, "not found")
         except KeyError as exc:
             self._error(404, str(exc))
         except ValueError as exc:
             self._error(400, str(exc))
+        except BrokenPipeError:
+            self.close_connection = True
         except Exception as exc:  # pragma: no cover - defensive
             self._error(500, "%s: %s" % (type(exc).__name__, exc))
 
+    # ------------------------------------------------------------------ #
     def _auth_headers(self):
         rid = self.headers.get("X-Release", "")
         proxy_id = self.headers.get("X-Proxy", "")
@@ -597,26 +619,59 @@ class _Handler(BaseHTTPRequestHandler):
             return None
         return rid, proxy_id, token
 
-    def _handle_offer(self, raw: bytes):
+    def _serve_manifest(self):
         auth = self._auth_headers()
         if auth is None:
             return
-        manifest, needed = self.store.build_manifest(raw)
+        rid = auth[0]
+        try:
+            manifest = self.store.build_manifest(rid)
+        except KeyError:
+            self._error(404, "unknown release")
+            return
         self._send_bytes(200, manifest)
 
-    def _serve_chunk(self, chash: str):
+    def _serve_fetch(self, raw: bytes):
         auth = self._auth_headers()
         if auth is None:
             return
-        if len(chash) != 64:
-            self._error(400, "bad chunk id")
+        try:
+            _, wanted = delta.decode_fetch_request(raw)
+        except ValueError as exc:
+            self._error(400, str(exc))
             return
-        path = self.store.get_chunk_path(chash)
-        if path is None or not os.path.exists(path):
-            self._error(404, "unknown chunk")
-            return
-        with open(path, "rb") as fh:
-            self._send_bytes(200, fh.read())
+        # Resolve every wanted chunk first so a bad id fails before we commit
+        # to a streaming 200 response.
+        resolved = []
+        for wid in wanted:
+            info = self.store.chunk_info_by_wire(wid)
+            if info is None:
+                self._error(404, "unknown chunk id %s" % wid)
+                return
+            resolved.append((wid, info[0], info[1]))
+        rid = auth[0]
+        total = (len(delta.FETCH_RESP_MAGIC) + delta.RELEASE_ID_LEN + 4
+                 + sum(delta.WIRE_ID_LEN + 4 + size for _, _, size in resolved))
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Length", str(total))
+        self.end_headers()
+        try:
+            self.wfile.write(delta.fetch_response_header(
+                bytes.fromhex(rid), len(resolved)))
+            for wid, relpath, size in resolved:
+                self.wfile.write(delta.fetch_record_header(wid, size))
+                with open(os.path.join(self.store.data_dir, relpath), "rb") as fh:
+                    while True:
+                        block = fh.read(1 << 16)
+                        if not block:
+                            break
+                        self.wfile.write(block)
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            # The proxy keeps whatever chunks it already persisted and simply
+            # re-requests the rest on the next attempt.
+            self.close_connection = True
 
 
 class PublisherServer(ThreadingHTTPServer):

@@ -6,11 +6,16 @@ under one data directory (SQLite + content-addressed files), so:
 * a restart resumes an in-progress download from chunks already on disk;
 * a rollback works with the publisher offline, because the pre-switch
   package is retained locally and the pointer swap is a local operation;
-* business readers always get one complete, fully fsynced configuration —
+* business readers always get one complete, fully fsynced configuration --
   a package becomes "current" only by an atomic pointer rename.
 
-Application-layer traffic is metered at the socket wrapper and persisted
-after every exchange, so the 128 KiB budget survives a proxy restart.
+Delta delivery is content-defined.  The agent downloads the target package's
+ordered chunk manifest, keeps the chunks it already holds (from its old
+package), and fetches only the missing ones, so a <=4 KiB edit moves just a
+few small chunks.  Application-layer traffic is metered at the socket wrapper
+and persisted after every exchange; the metered window runs from the poll
+that triggers authorization to the activation-confirmation response, so the
+32 KiB budget survives a proxy restart.
 """
 
 from __future__ import annotations
@@ -21,6 +26,7 @@ import json
 import os
 import shutil
 import sqlite3
+import struct
 import sys
 import threading
 import time
@@ -30,24 +36,24 @@ from urllib.parse import urlparse
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 try:  # package-style invocation
-    from . import common
+    from . import common, delta
     from .common import (
         DEP_IDLE, DEP_DOWNLOADING, DEP_SWITCHED, DEP_ROLLED_BACK,
         json_dumps, json_loads, sha256_hex,
     )
     from .delta import (
-        chunkify, decode_manifest, encode_offer, write_order_file,
-        read_order_file,
+        chunkify, wire_id_of, decode_manifest, encode_fetch_request,
+        write_order_file, read_order_file,
     )
 except ImportError:  # script-style invocation
-    from releng import common
+    from releng import common, delta
     from releng.common import (
         DEP_IDLE, DEP_DOWNLOADING, DEP_SWITCHED, DEP_ROLLED_BACK,
         json_dumps, json_loads, sha256_hex,
     )
     from releng.delta import (
-        chunkify, decode_manifest, encode_offer, write_order_file,
-        read_order_file,
+        chunkify, wire_id_of, decode_manifest, encode_fetch_request,
+        write_order_file, read_order_file,
     )
 
 POLL_TIMEOUT = 25.0
@@ -60,9 +66,11 @@ CREATE TABLE IF NOT EXISTS meta (
 );
 CREATE TABLE IF NOT EXISTS local_chunks (
     sha256 TEXT PRIMARY KEY,
+    wire_id TEXT NOT NULL,
     relpath TEXT NOT NULL,
     size INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_local_wire ON local_chunks(wire_id);
 CREATE TABLE IF NOT EXISTS releases (
     rid TEXT PRIMARY KEY,
     stage TEXT NOT NULL,
@@ -82,10 +90,12 @@ CREATE TABLE IF NOT EXISTS releases (
 CREATE TABLE IF NOT EXISTS pending_chunks (
     rid TEXT NOT NULL,
     sha256 TEXT NOT NULL,
+    wire_id TEXT NOT NULL,
     relpath TEXT NOT NULL,
     size INTEGER NOT NULL,
     PRIMARY KEY (rid, sha256)
 );
+CREATE INDEX IF NOT EXISTS idx_pending_wire ON pending_chunks(rid, wire_id);
 """
 
 
@@ -166,6 +176,8 @@ class CountingHTTPConnection(http.client.HTTPConnection):
 
 
 class PersistedCounter:
+    """Meters bytes straight into the durable per-release traffic total."""
+
     def __init__(self, store, rid):
         self.store = store
         self.rid = rid
@@ -176,6 +188,17 @@ class PersistedCounter:
             return
         with self.lock:
             self.store.add_traffic(self.rid, n)
+
+
+class _LocalCounter:
+    """Counts a single exchange; folded into the budget only if it is the
+    authorization-triggering poll."""
+
+    def __init__(self):
+        self.total = 0
+
+    def add(self, n: int):
+        self.total += n
 
 
 # --------------------------------------------------------------------------- #
@@ -261,49 +284,60 @@ class ProxyStore:
             rel = os.path.join("chunks", chash + ".bin")
             common.atomic_write_bytes(os.path.join(self.data_dir, rel), payload)
             self.conn.execute(
-                "INSERT OR IGNORE INTO local_chunks(sha256,relpath,size) "
-                "VALUES(?,?,?)", (chash, rel, len(payload)))
+                "INSERT OR IGNORE INTO local_chunks(sha256,wire_id,relpath,"
+                "size) VALUES(?,?,?,?)",
+                (chash, wire_id_of(chash), rel, len(payload)))
         self.conn.commit()
 
-    def chunk_path(self, chash: str):
+    def chunk_path_by_wire(self, rid: str, wire_id: str):
         row = self.conn.execute(
-            "SELECT relpath FROM local_chunks WHERE sha256=?",
-            (chash,)).fetchone()
+            "SELECT relpath FROM local_chunks WHERE wire_id=?",
+            (wire_id,)).fetchone()
         if row:
             return os.path.join(self.data_dir, row["relpath"])
         row = self.conn.execute(
-            "SELECT relpath FROM pending_chunks WHERE sha256=?",
-            (chash,)).fetchone()
+            "SELECT relpath FROM pending_chunks WHERE rid=? AND wire_id=?",
+            (rid, wire_id)).fetchone()
         return os.path.join(self.data_dir, row["relpath"]) if row else None
 
-    def all_local_hashes(self):
-        rows = self.conn.execute(
-            "SELECT sha256 FROM local_chunks").fetchall()
-        return [r["sha256"] for r in rows]
+    def held_wire_ids(self, rid: str):
+        """Wire ids usable as delta base: every local chunk plus the chunks
+        already staged for this release."""
+        ids = {r["wire_id"] for r in
+               self.conn.execute("SELECT wire_id FROM local_chunks")}
+        ids |= {r["wire_id"] for r in
+                self.conn.execute(
+                    "SELECT wire_id FROM pending_chunks WHERE rid=?", (rid,))}
+        return ids
 
-    def save_pending_order(self, rid: str, hashes):
+    def save_pending_order(self, rid: str, wire_ids):
         path = os.path.join(self.staging_dir, rid, "order.list")
-        write_order_file(path, hashes)
+        write_order_file(path, wire_ids)
 
     def load_pending_order(self, rid: str):
         path = os.path.join(self.staging_dir, rid, "order.list")
+        if not os.path.exists(path):
+            return None
         return read_order_file(path)
 
     def promote_pending_chunks(self, rid: str):
         """Move fully-downloaded staging chunks into the shared chunk store."""
-        for chash in self.load_pending_order(rid):
+        for row in self.conn.execute(
+                "SELECT sha256, wire_id, relpath, size FROM pending_chunks "
+                "WHERE rid=?", (rid,)).fetchall():
             if self.conn.execute(
                     "SELECT 1 FROM local_chunks WHERE sha256=?",
-                    (chash,)).fetchone():
+                    (row["sha256"],)).fetchone():
                 continue
-            src = os.path.join(self.staging_dir, rid, chash + ".part")
-            rel = os.path.join("chunks", chash + ".bin")
+            src = os.path.join(self.data_dir, row["relpath"])
+            rel = os.path.join("chunks", row["sha256"] + ".bin")
             dst = os.path.join(self.data_dir, rel)
             with open(src, "rb") as fh:
                 common.atomic_write_bytes(dst, fh.read())
             self.conn.execute(
-                "INSERT OR IGNORE INTO local_chunks(sha256,relpath,size) "
-                "VALUES(?,?,?)", (chash, rel, os.path.getsize(dst)))
+                "INSERT OR IGNORE INTO local_chunks(sha256,wire_id,relpath,"
+                "size) VALUES(?,?,?,?)",
+                (row["sha256"], row["wire_id"], rel, row["size"]))
         self.conn.commit()
 
     # ---- release row --------------------------------------------------- #
@@ -350,22 +384,19 @@ class ProxyStore:
             (time.time(), rid))
         self.conn.commit()
 
-    def add_pending_chunk(self, rid: str, chash: str, data: bytes):
+    def add_pending_chunk(self, rid: str, chash: str, wire_id: str,
+                          data: bytes):
         rel = os.path.join("staging", rid, chash + ".part")
         full = os.path.join(self.data_dir, rel)
         os.makedirs(os.path.dirname(full), exist_ok=True)
         common.atomic_write_bytes(full, data)
         self.conn.execute(
-            "INSERT OR IGNORE INTO pending_chunks(rid,sha256,relpath,size) "
-            "VALUES(?,?,?,?)", (rid, chash, rel, len(data)))
+            "INSERT OR IGNORE INTO pending_chunks(rid,sha256,wire_id,relpath,"
+            "size) VALUES(?,?,?,?,?)",
+            (rid, chash, wire_id, rel, len(data)))
         self.conn.commit()
 
-    def pending_hashes(self, rid: str):
-        rows = self.conn.execute(
-            "SELECT sha256 FROM pending_chunks WHERE rid=?", (rid,)).fetchall()
-        return {r["sha256"] for r in rows}
-
-    def record_switch(self, rid: str, from_cur: dict, target_sha: str,
+    def record_switch(self, rid: str, from_cur, target_sha: str,
                       target_version: str):
         # chunks of the new package become reusable local content, using the
         # publisher-provided order (no re-chunkifying of 2 MiB required)
@@ -373,7 +404,9 @@ class ProxyStore:
         self.conn.execute(
             "UPDATE releases SET stage=?, switched_from_sha=?, "
             "switched_from_version=?, switched_at=? WHERE rid=?",
-            (DEP_SWITCHED, from_cur["sha256"], from_cur["version"],
+            (DEP_SWITCHED,
+             from_cur["sha256"] if from_cur else None,
+             from_cur["version"] if from_cur else None,
              time.time(), rid))
         self.conn.commit()
         self.meta_set("current_sha", target_sha)
@@ -418,10 +451,6 @@ class ProxyAgent:
                                               timeout=POLL_TIMEOUT)
         return CountingHTTPConnection(self.host, self.port, counter)
 
-    def _chunk_available(self, chash: str) -> bool:
-        path = self.store.chunk_path(chash)
-        return bool(path and os.path.exists(path))
-
     # ------------------------------------------------------------------ #
     def run(self):
         while not self._stop.is_set():
@@ -457,7 +486,10 @@ class ProxyAgent:
                 "from_sha": rel["switched_from_sha"],
                 "to_sha": rel["rollback_to_sha"],
                 "at": rel["rollback_at"]}
-        conn = self._connection()
+        # Meter this single poll; its bytes join the budget only if it is the
+        # one that returns the switch authorization (window start).
+        probe = _LocalCounter()
+        conn = self._connection(probe)
         conn.request("POST", "/api/v1/poll", body=json_dumps(body),
                      headers={"Content-Type": "application/json"})
         resp = conn.getresponse()
@@ -468,8 +500,9 @@ class ProxyAgent:
         msg = json_loads(data)
         self.store.mark_poll_ok(rid)
         if msg.get("type") == "AUTH":
-            self.log("received switch token for %s -> %s" % (
-                rid, msg["version"]))
+            self.store.add_traffic(rid, probe.total)
+            self.log("received switch token for %s -> %s (authorizing poll "
+                     "metered %d bytes)" % (rid, msg["version"], probe.total))
             self.store.begin_authorization(msg)
             new_rel = self.store.get_release(rid)
             if new_rel["stage"] == DEP_DOWNLOADING:
@@ -484,54 +517,94 @@ class ProxyAgent:
                          "somewhere)" % rid)
 
     # ------------------------------------------------------------------ #
+    @staticmethod
+    def _read_exact(resp, n: int) -> bytes:
+        buf = bytearray()
+        while len(buf) < n:
+            piece = resp.read(n - len(buf))
+            if not piece:
+                raise OSError("connection closed mid-fetch (%d/%d bytes)"
+                              % (len(buf), n))
+            buf += piece
+        return bytes(buf)
+
+    def _get_manifest(self, rid: str, rel: dict, counter, headers):
+        conn = self._connection(counter)
+        conn.request("GET", "/api/v1/delta/manifest", headers=headers)
+        resp = conn.getresponse()
+        blob = resp.read()
+        conn.close()
+        if resp.status != 200:
+            raise OSError("manifest HTTP %s: %s" % (resp.status, blob[:200]))
+        _, target_sha, order = decode_manifest(blob)
+        if target_sha != rel["target_sha"]:
+            raise OSError("manifest target %s != authorized %s"
+                          % (target_sha, rel["target_sha"]))
+        self.store.save_pending_order(rid, order)
+        return order
+
+    def _fetch_missing(self, rid: str, missing, counter, headers):
+        if not missing:
+            return
+        body = encode_fetch_request(bytes.fromhex(rid), missing)
+        conn = self._connection(counter)
+        conn.request("POST", "/api/v1/delta/fetch", body=body,
+                     headers=dict(headers, **{
+                         "Content-Type": "application/octet-stream"}))
+        resp = conn.getresponse()
+        if resp.status != 200:
+            blob = resp.read()
+            conn.close()
+            raise OSError("fetch HTTP %s: %s" % (resp.status, blob[:200]))
+        head = self._read_exact(
+            resp, len(delta.FETCH_RESP_MAGIC) + delta.RELEASE_ID_LEN + 4)
+        if not head.startswith(delta.FETCH_RESP_MAGIC):
+            conn.close()
+            raise OSError("bad fetch-response magic")
+        (count,) = struct.unpack(">I", head[len(delta.FETCH_RESP_MAGIC)
+                                            + delta.RELEASE_ID_LEN:])
+        for _ in range(count):
+            rec = self._read_exact(resp, delta.WIRE_ID_LEN + 4)
+            wire_id = rec[:delta.WIRE_ID_LEN].hex()
+            (length,) = struct.unpack(">I", rec[delta.WIRE_ID_LEN:])
+            payload = self._read_exact(resp, length)
+            chash = sha256_hex(payload)
+            if wire_id_of(chash) != wire_id:
+                conn.close()
+                raise OSError("chunk wire-id mismatch for %s" % wire_id)
+            # verified -> durable before the next chunk is read, so a dropped
+            # connection never loses already-checked progress
+            self.store.add_pending_chunk(rid, chash, wire_id, payload)
+        conn.close()
+
+    # ------------------------------------------------------------------ #
     def _execute_download(self, rid: str, rel: dict):
         counter = PersistedCounter(self.store, rid)
         headers = {"X-Release": rid, "X-Proxy": self.proxy_id,
                    "X-Token": rel["token"]}
-        cur = self.store.current()
-        if cur is None:
-            raise OSError("no local base configuration loaded")
 
-        # 1) offer: every content chunk we already hold (from any previous
-        #    package), plus the current package's ordered list. A restarted
-        #    proxy simply re-offers; the manifest is small and idempotent.
-        have = self.store.all_local_hashes()
-        offer = encode_offer(bytes.fromhex(rid), have)
-        conn = self._connection(counter)
-        conn.request("POST", "/api/v1/delta/offer", body=offer, headers=headers)
-        resp = conn.getresponse()
-        manifest_blob = resp.read()
-        conn.close()
-        if resp.status != 200:
-            raise OSError("offer HTTP %s: %s" %
-                          (resp.status, manifest_blob[:200]))
-        _, order = decode_manifest(manifest_blob)
-        self.store.save_pending_order(rid, order)
-        missing = [h for h in order
-                   if not self._chunk_available(h)]
-        self.log("delta: manifest %d chunk(s), %d to fetch for %s" % (
-            len(order), len(missing), rid))
+        # 1) ordered chunk manifest of the target; a restart reuses the one
+        #    already on disk instead of re-downloading it
+        order = self.store.load_pending_order(rid)
+        if order is None:
+            order = self._get_manifest(rid, rel, counter, headers)
+            self.log("delta: manifest %d chunk(s) for %s" % (len(order), rid))
 
-        # 2) fetch every missing chunk; rows on disk make this resumable
-        for chash in missing:
-            conn = self._connection(counter)
-            conn.request("GET", "/api/v1/chunk/" + chash, headers=headers)
-            resp = conn.getresponse()
-            blob = resp.read()
-            conn.close()
-            if resp.status != 200:
-                raise OSError("chunk HTTP %s" % resp.status)
-            if sha256_hex(blob) != chash:
-                raise OSError("chunk hash mismatch for %s" % chash)
-            self.store.add_pending_chunk(rid, chash, blob)
+        # 2) fetch only the chunks not already held locally or staged
+        held = self.store.held_wire_ids(rid)
+        missing = [w for w in order if w not in held]
+        if missing:
+            self.log("delta: fetching %d missing chunk(s) for %s"
+                     % (len(missing), rid))
+        self._fetch_missing(rid, missing, counter, headers)
 
         # 3) reconstruct the full target package in manifest order and
-        #    verify it end to end
+        #    verify it end to end against the authorized hash
         pieces = []
-        for chash in order:
-            path = self.store.chunk_path(chash)
+        for wire_id in order:
+            path = self.store.chunk_path_by_wire(rid, wire_id)
             if not path or not os.path.exists(path):
-                raise OSError("missing chunk after download: %s" % chash)
+                raise OSError("missing chunk after download: %s" % wire_id)
             with open(path, "rb") as fh:
                 pieces.append(fh.read())
         target = b"".join(pieces)
@@ -551,7 +624,9 @@ class ProxyAgent:
         self.store.record_switch(rid, before, rel["target_sha"],
                                  rel["target_version"])
         self.log("switched %s: %s -> %s" % (
-            self.proxy_id, before["version"], rel["target_version"]))
+            self.proxy_id,
+            before["version"] if before else "<none>",
+            rel["target_version"]))
 
         # 5) durable receipt (retried across outages; idempotent server side)
         self._send_receipt(rid, rel, counter)
@@ -600,6 +675,9 @@ def cmd_rollback(store: ProxyStore):
             "rollback only valid after a forward switch; stage=%s"
             % rel["stage"])
     from_sha = rel["switched_from_sha"]
+    if not from_sha:
+        raise SystemExit("no pre-switch package recorded; nothing to "
+                         "roll back to")
     target_path = os.path.join(store.versions_dir, from_sha + ".bin")
     if not os.path.exists(target_path):
         raise SystemExit("pre-switch package %s is missing on disk" % from_sha)
@@ -632,7 +710,6 @@ def cmd_read_config(store: ProxyStore, out_path: str = None):
             cur["version"]))
     else:
         with open(cur["path"], "rb") as fh:
-            import sys
             shutil.copyfileobj(fh, sys.stdout.buffer)
 
 

@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# Single-machine demo: one publisher, two proxies, two batches, then status.
-# Uses only the Python standard library; the publisher picks a free port and
-# writes its endpoint to <data>/publisher.endpoint.
+# Single-machine demo: one publisher, two proxies with *different* old
+# packages, one differential release.  Uses only the Python standard library;
+# the publisher picks a free port and writes its endpoint to
+# <data>/publisher.endpoint.  For the full acceptance scenario (three agents,
+# 32 KiB budget, disconnect/restart, offline rollback) run ./run_acceptance.sh
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
@@ -11,7 +13,7 @@ PY="${PYTHON:-python3}"
 rm -rf "$WORK"
 mkdir -p "$WORK"
 
-echo "== generating sample packages =="
+echo "== generating sample packages (target + two distinct old packages) =="
 "$PY" -I "$ROOT/releng/make_packages.py" --out "$WORK/sample" >/dev/null
 
 echo "== starting publisher (ephemeral port) =="
@@ -30,16 +32,15 @@ PUB_URL="$(cat "$EP_FILE")"
 echo "publisher endpoint: $PUB_URL"
 
 "$PY" -I "$ROOT/releng/publisher.py" import-package \
-  --server "$PUB_URL" --path "$WORK/sample/old.bin" --version v1.0.0
-"$PY" -I "$ROOT/releng/publisher.py" import-package \
-  --server "$PUB_URL" --path "$WORK/sample/new.bin" --version v2.0.0 \
-  | tee "$WORK/new-info.json"
-NEW_SHA=$("$PY" -c 'import json;print(json.load(open("'"$WORK"'/new-info.json"))["sha256"])')
+  --server "$PUB_URL" --path "$WORK/sample/target.bin" --version v2.0.0 \
+  | tee "$WORK/target-info.json"
+NEW_SHA=$("$PY" -c 'import json;print(json.load(open("'"$WORK"'/target-info.json"))["sha256"])')
 
-for pid in p1 p2; do
-  "$PY" -I "$ROOT/releng/proxy.py" load-local \
-    --data "$WORK/$pid" --path "$WORK/sample/old.bin" --version v1.0.0 >/dev/null
-done
+# each proxy preloads its own distinct old package
+"$PY" -I "$ROOT/releng/proxy.py" load-local \
+  --data "$WORK/p1" --path "$WORK/sample/old_a.bin" --version v1.0.0-a >/dev/null
+"$PY" -I "$ROOT/releng/proxy.py" load-local \
+  --data "$WORK/p2" --path "$WORK/sample/old_b.bin" --version v1.0.0-b >/dev/null
 
 REL=$("$PY" - "$PUB_URL" "$NEW_SHA" <<'EOF'
 import json, sys, http.client
@@ -84,7 +85,7 @@ echo
   --server "$PUB_URL" --release "$REL"
 echo
 for pid in p1 p2; do
-  echo "== $pid local status =="
+  echo "== $pid local status (note metered traffic_bytes) =="
   "$PY" -I "$ROOT/releng/proxy.py" status --data "$WORK/$pid"
 done
 echo
